@@ -1,5 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+import json
 import os
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -22,11 +26,74 @@ class SearchTest(unittest.TestCase):
         self.addCleanup(db.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
         self.client = self.enterContext(TestClient(create_app(make_conninfo(url, options=f"-c search_path={schema}"))))
 
-    def json(self, path, body=None):
+    def json(self, path, body=None, headers=None):
         url = f"/api/{path}"
-        response = self.client.get(url) if body is None else self.client.post(url, json=body)
+        response = self.client.get(url, headers=headers) if body is None else self.client.post(url, json=body, headers=headers)
         response.raise_for_status()
         return response.json()
+
+    def account(self, name):
+        credentials = {"email": f"{name}@example.test", "password": "local-test-password-123"}
+        self.json("auth/register", credentials)
+        session = self.json("auth/login", credentials)
+        return {"Authorization": f"Bearer {session['token']}"}
+
+    def listing(self):
+        return {
+            "category": "bass", "name": "検証用エレキベース", "description": "自宅練習用",
+            "price": 12501, "attributes": {"brand": "Squier", "condition": "中古・傷あり",
+                                          "operation": "動作確認済み", "color": "黒", "strings": "4弦"},
+        }
+
+    def test_authenticated_purchase_and_concurrent_buyers(self):
+        data = self.listing()
+        self.assertEqual(self.client.post("/api/listings", json=data).status_code, 401)
+        seller = self.account("seller")
+        buyers = [self.account("buyer-a"), self.account("buyer-b")]
+        item = self.json("listings", data, seller)
+        path = f"/api/listings/{item['id']}/purchase"
+        self.assertEqual(self.client.post(path).status_code, 401)
+        self.assertEqual(self.client.post(path, headers=seller).status_code, 403)
+        def buy(headers):
+            return self.client.post(path, headers=headers)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(buy, buyers))
+        self.assertEqual(sorted(response.status_code for response in responses), [201, 409])
+        receipt = next(response.json() for response in responses if response.status_code == 201)
+        self.assertEqual(receipt["price"], data["price"])
+        results = self.json("search", {"query": "エレキベース", "budget": 15000})["items"]
+        self.assertEqual(next(row["status"] for row in results if row["id"] == item["id"]), "sold")
+
+    def test_logout_revokes_session(self):
+        token = self.account("logout")
+        self.assertEqual(self.client.post("/api/auth/logout", headers=token).status_code, 204)
+        self.assertEqual(self.client.post("/api/listings", json=self.listing(), headers=token).status_code, 401)
+
+    def test_unsupervised_similar_products(self):
+        response = self.json("listings/sample-1/similar")
+        self.assertTrue(response["items"])
+        self.assertNotIn("sample-1", [item["id"] for item in response["items"]])
+        all_basses = self.json("search", {"query": "エレキベース", "budget": 30000})["items"]
+        self.assertTrue({item["id"] for item in response["items"]} <= {item["id"] for item in all_basses})
+        self.assertEqual(response, self.json("listings/sample-1/similar"))
+
+    def test_gemini_requires_login_and_handles_missing_configuration(self):
+        path = "/api/listings/draft"
+        self.assertEqual(self.client.post(path, json=self.listing()).status_code, 401)
+        token = self.account("draft-seller")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_MODEL": ""}):
+            self.assertEqual(self.client.post(path, json=self.listing(), headers=token).status_code, 503)
+        reply = {"candidates": [{"content": {"parts": [{"thought": True, "text": "internal"},
+                                                       {"text": "傷ありのエレキベースです。"}]}}]}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-test-key", "GEMINI_MODEL": "gemini-test"}), patch(
+            "gemini.urlopen", return_value=BytesIO(json.dumps(reply).encode()),
+        ) as transport:
+            self.assertEqual(self.json("listings/draft", self.listing(), token),
+                             {"description": "傷ありのエレキベースです。"})
+            request = transport.call_args.args[0]
+            self.assertIn("/v1beta/models/gemini-test:generateContent", request.full_url)
+            self.assertEqual(request.get_header("X-goog-api-key"), "fake-test-key")
+            self.assertNotIn("example.test", request.data.decode())
 
     def test_search_filters_preferences_and_budget_boundary(self):
         query = "エレキベース"
@@ -85,11 +152,7 @@ class SearchTest(unittest.TestCase):
         self.assertIn("練習用", intent[0]["description"])
 
     def test_listing_is_searchable_and_has_separate_price_stats(self):
-        item = self.json("listings", {
-            "category": "bass", "name": "検証用エレキベース", "description": "自宅練習用",
-            "price": 12501, "attributes": {"brand": "Squier", "condition": "中古・傷あり",
-                                           "operation": "動作確認済み", "color": "黒", "strings": "4弦"},
-        })
+        item = self.json("listings", self.listing(), self.account("catalog-seller"))
         self.assertEqual(item["origin"], "listing")
         bands = self.json(f"suggestions?query={quote('エレキベース')}")["bands"]
         band = next(band for band in bands if band["upper"] == 15000)

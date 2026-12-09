@@ -1,17 +1,26 @@
 from contextlib import asynccontextmanager
 import os
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
+from accounts import login, logout, register, session_account
 from catalog import CATEGORIES, SAMPLES, category_for, get_field_specs, normalize, positive_price, price_bands, read_text, validate_listing
+from clustering import similar_items
+from gemini import description_draft
 from recommend import text_features, train
-from storage import CatalogStore, database_conninfo
+from storage import CatalogStore, PurchaseError, database_conninfo
 
 MODEL = train()
+BEARER = HTTPBearer(auto_error=False)
+
+
+def required_account(request: Request, credentials=Depends(BEARER)):
+    return session_account(request.app.state.store, credentials.credentials if credentials else None)
 
 
 def suggestions(query, store):
@@ -20,7 +29,7 @@ def suggestions(query, store):
         return {"category": None, "bands": [], "fields": []}
     items = store.listings(category)
     return {
-        "category": CATEGORIES[category]["label"], "bands": price_bands(category, items),
+        "category": CATEGORIES[category]["label"], "bands": price_bands(category, [item for item in items if item["status"] == "available"]),
         "fields": get_field_specs(category, items),
     }
 
@@ -109,7 +118,7 @@ def create_app(conninfo=None):
         CORSMiddleware,
         allow_origins=[origin.strip() for origin in origins.split(",") if origin.strip()],
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Authorization"],
     )
 
     @api.exception_handler(ValueError)
@@ -119,6 +128,24 @@ def create_app(conninfo=None):
     @api.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError):
         return JSONResponse({"error": "入力形式を確認してください。"}, status_code=400)
+
+    @api.exception_handler(HTTPException)
+    async def request_error(_request: Request, error: HTTPException):
+        return JSONResponse({"error": error.detail}, status_code=error.status_code, headers=error.headers)
+
+    @api.post("/api/auth/register", status_code=201)
+    def register_account(payload: dict, request: Request):
+        return register(request.app.state.store, payload)
+
+    @api.post("/api/auth/login")
+    def login_account(payload: dict, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return login(request.app.state.store, payload)
+
+    @api.post("/api/auth/logout", status_code=204)
+    def logout_account(request: Request, credentials=Depends(BEARER)):
+        logout(request.app.state.store, credentials.credentials if credentials else None)
+        return Response(status_code=204)
 
     @api.get("/healthz")
     def health(request: Request):
@@ -139,8 +166,29 @@ def create_app(conninfo=None):
         return search(payload, request.app.state.store)
 
     @api.post("/api/listings", status_code=201)
-    def add_listing(payload: dict, request: Request):
-        return request.app.state.store.create_listing(validate_listing(payload))
+    def add_listing(payload: dict, request: Request, account=Depends(required_account)):
+        return request.app.state.store.create_listing(validate_listing(payload), account["id"])
+
+    @api.get("/api/listings/{item_id}/similar")
+    def similar_listings(item_id: str, request: Request):
+        store = request.app.state.store
+        category = store.listing_category(item_id)
+        if category is None:
+            raise HTTPException(404, "対象の商品が見つかりません。")
+        items = [item for item in store.listings(category) if item["status"] == "available"]
+        return {"items": [{key: item[key] for key in ("id", "name", "price", "origin")}
+                          for item in similar_items(items, item_id)]}
+
+    @api.post("/api/listings/draft")
+    def draft_listing(payload: dict, _account=Depends(required_account)):
+        return {"description": description_draft(validate_listing(payload))}
+
+    @api.post("/api/listings/{item_id}/purchase", status_code=201)
+    def purchase_listing(item_id: str, request: Request, account=Depends(required_account)):
+        try:
+            return request.app.state.store.purchase(item_id, account["id"])
+        except PurchaseError as error:
+            raise HTTPException(error.status, str(error)) from error
 
     return api
 

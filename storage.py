@@ -14,6 +14,12 @@ VALUES (%(id)s, %(category)s, %(name)s, %(description)s, %(price)s, %(origin)s, 
 """
 
 
+class PurchaseError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def database_conninfo():
     if url := os.environ.get("DATABASE_URL"):
         return make_conninfo(url, connect_timeout=5)
@@ -56,15 +62,42 @@ class CatalogStore:
     def listings(self, category):
         with self.connect() as db:
             return db.execute("""
-                SELECT id, category, name, description, price, origin, attributes
+                SELECT id, category, name, description, price, origin, attributes, seller_id, status
                 FROM catalog_items WHERE category = %s ORDER BY id
                 """, (category,)).fetchall()
 
-    def create_listing(self, item):
-        item = {**item, "id": f"listing-{uuid4().hex}"}
+    def listing_category(self, item_id):
         with self.connect() as db:
-            db.execute(INSERT, row_params(item))
+            row = db.execute("SELECT category FROM catalog_items WHERE id = %s AND status = 'available'",
+                             (item_id,)).fetchone()
+        return row["category"] if row else None
+
+    def create_listing(self, item, seller_id):
+        item = {**item, "id": f"listing-{uuid4().hex}", "seller_id": seller_id, "status": "available"}
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO catalog_items (id, category, name, description, price, origin, attributes, seller_id)
+                   VALUES (%(id)s, %(category)s, %(name)s, %(description)s, %(price)s, %(origin)s, %(attributes)s, %(seller_id)s)""",
+                row_params(item),
+            )
         return item
+
+    def purchase(self, item_id, buyer_id):
+        with self.connect() as db:
+            item = db.execute(
+                "SELECT seller_id, status, price FROM catalog_items WHERE id = %s FOR UPDATE", (item_id,),
+            ).fetchone()
+            if item is None or item["seller_id"] is None:
+                raise PurchaseError(404, "購入可能な出品が見つかりません。")
+            if item["seller_id"] == buyer_id:
+                raise PurchaseError(403, "自分の商品は購入できません。")
+            if item["status"] != "available":
+                raise PurchaseError(409, "この商品は売却済みです。")
+            order_id = uuid4().hex
+            db.execute("INSERT INTO orders (id, item_id, buyer_id, price) VALUES (%s, %s, %s, %s)",
+                       (order_id, item_id, buyer_id, item["price"]))
+            db.execute("UPDATE catalog_items SET status = 'sold' WHERE id = %s", (item_id,))
+            return {"id": order_id, "item_id": item_id, "price": item["price"], "status": "sold"}
 
     def import_listings(self, items):
         inserted = 0
@@ -74,7 +107,10 @@ class CatalogStore:
                 if result.fetchone():
                     inserted += 1
                     continue
-                existing = db.execute("SELECT * FROM catalog_items WHERE id = %s", (item["id"],)).fetchone()
+                existing = db.execute(
+                    "SELECT id, category, name, description, price, origin, attributes FROM catalog_items WHERE id = %s",
+                    (item["id"],),
+                ).fetchone()
                 if existing != item:
                     raise ValueError(f"既存の出品IDと内容が一致しません。取り込みを中止しました: {item['id']}")
         return inserted
