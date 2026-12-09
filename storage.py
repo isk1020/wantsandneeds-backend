@@ -62,7 +62,8 @@ class CatalogStore:
     def listings(self, category):
         with self.connect() as db:
             return db.execute("""
-                SELECT id, category, name, description, price, origin, attributes, seller_id, status
+                SELECT id, category, name, description, price, origin, attributes, seller_id, status,
+                       photo_jpeg IS NOT NULL AS has_photo, checks
                 FROM catalog_items WHERE category = %s ORDER BY id
                 """, (category,)).fetchall()
 
@@ -72,13 +73,23 @@ class CatalogStore:
                              (item_id,)).fetchone()
         return row["category"] if row else None
 
-    def create_listing(self, item, seller_id):
-        item = {**item, "id": f"listing-{uuid4().hex}", "seller_id": seller_id, "status": "available"}
+    def listing_photo(self, item_id):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT photo_jpeg FROM catalog_items WHERE id = %s", (item_id,),
+            ).fetchone()
+        return row["photo_jpeg"] if row else None
+
+    def create_listing(self, item, seller_id, photo=None, checks=()):
+        item = {**item, "id": f"listing-{uuid4().hex}", "seller_id": seller_id, "status": "available",
+                "has_photo": photo is not None, "checks": list(checks)}
         with self.connect() as db:
             db.execute(
-                """INSERT INTO catalog_items (id, category, name, description, price, origin, attributes, seller_id)
-                   VALUES (%(id)s, %(category)s, %(name)s, %(description)s, %(price)s, %(origin)s, %(attributes)s, %(seller_id)s)""",
-                row_params(item),
+                """INSERT INTO catalog_items (id, category, name, description, price, origin, attributes,
+                                              seller_id, photo_jpeg, checks)
+                   VALUES (%(id)s, %(category)s, %(name)s, %(description)s, %(price)s, %(origin)s, %(attributes)s,
+                           %(seller_id)s, %(photo)s, %(checks)s)""",
+                {**row_params(item), "photo": photo, "checks": Json(item["checks"])},
             )
         return item
 

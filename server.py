@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import json
 import os
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -11,7 +12,8 @@ from starlette.concurrency import run_in_threadpool
 from accounts import login, logout, register, session_account
 from catalog import CATEGORIES, SAMPLES, category_for, get_field_specs, normalize, positive_price, price_bands, read_text, validate_listing
 from clustering import similar_items
-from gemini import description_draft
+from gemini import condition_questions, description_draft
+from listing_photo import MAX_LISTING_BODY, encode_photo
 from recommend import text_features, train
 from storage import CatalogStore, PurchaseError, database_conninfo
 
@@ -166,8 +168,40 @@ def create_app(conninfo=None):
         return search(payload, request.app.state.store)
 
     @api.post("/api/listings", status_code=201)
-    def add_listing(payload: dict, request: Request, account=Depends(required_account)):
-        return request.app.state.store.create_listing(validate_listing(payload), account["id"])
+    async def add_listing(request: Request, account=Depends(required_account)):
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(415, "JSONでリクエストしてください。")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_LISTING_BODY:
+                raise HTTPException(413, "リクエストが大きすぎます。")
+            body.extend(chunk)
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            raise HTTPException(400, "入力形式を確認してください。") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "入力形式を確認してください。")
+        item = validate_listing(payload)
+        checks = payload.get("checks", {})
+        if not isinstance(checks, dict) or len(checks) > 4:
+            raise ValueError("追加の確認項目は4件までです。")
+        answers = [{"label": read_text(key, "確認項目", 40), "answer": read_text(value, "回答", 100)}
+                   for key, value in checks.items()]
+        photo = await run_in_threadpool(encode_photo, payload["photo"]) if "photo" in payload else None
+        return await run_in_threadpool(request.app.state.store.create_listing, item, account["id"], photo, answers)
+
+    @api.post("/api/listings/questions")
+    def listing_questions(payload: dict, _account=Depends(required_account)):
+        return {"questions": condition_questions(read_text(payload.get("name"), "商品名", 100))}
+
+    @api.get("/api/listings/{item_id}/photo")
+    def listing_photo(item_id: str, request: Request):
+        photo = request.app.state.store.listing_photo(item_id)
+        if photo is None:
+            raise HTTPException(404, "写真がありません。")
+        return Response(photo, media_type="image/jpeg",
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     @api.get("/api/listings/{item_id}/similar")
     def similar_listings(item_id: str, request: Request):

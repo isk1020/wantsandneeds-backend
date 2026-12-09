@@ -18,6 +18,9 @@ ALTER TABLE catalog_items ADD COLUMN IF NOT EXISTS seller_id TEXT REFERENCES acc
 ALTER TABLE catalog_items ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'available'
     CHECK (status IN ('available', 'sold'));
 
+ALTER TABLE catalog_items ADD COLUMN IF NOT EXISTS photo_jpeg BYTEA;
+ALTER TABLE catalog_items ADD COLUMN IF NOT EXISTS checks JSONB NOT NULL DEFAULT '[]';
+
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts (id),

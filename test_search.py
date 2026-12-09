@@ -1,3 +1,4 @@
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
@@ -8,6 +9,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from PIL import Image
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
@@ -94,6 +96,47 @@ class SearchTest(unittest.TestCase):
             self.assertIn("/v1beta/models/gemini-test:generateContent", request.full_url)
             self.assertEqual(request.get_header("X-goog-api-key"), "fake-test-key")
             self.assertNotIn("example.test", request.data.decode())
+
+    def test_listing_photo_and_name_only_questions(self):
+        listing = self.listing()
+        questions = "/api/listings/questions"
+        self.assertEqual(self.client.post(questions, json={"name": listing["name"]}).status_code, 401)
+        token = self.account("photo-seller")
+        image = BytesIO()
+        Image.new("RGB", (1400, 100), "red").save(image, "JPEG", exif=b"Exif\x00\x00synthetic")
+        payload = {**listing, "photo": b64encode(image.getvalue()).decode(),
+                   "checks": {"ノブの効き": "確認できた"}}
+        self.assertEqual(self.client.post("/api/listings", json=payload).status_code, 401)
+        reply = {"candidates": [{"content": {"parts": [{"text": '["ノブの効き","ケースの付属"]'}]}}]}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test", "GEMINI_MODEL": "gemini-test"}), patch(
+            "gemini.urlopen", return_value=BytesIO(json.dumps(reply).encode()),
+        ) as transport:
+            result = self.json("listings/questions", payload, token)
+            self.assertEqual(result, {"questions": ["ノブの効き", "ケースの付属"]})
+            sent = json.loads(transport.call_args.args[0].data)
+            self.assertEqual(json.loads(sent["contents"][0]["parts"][0]["text"]), {"商品名": listing["name"]})
+        for malformed, expected in [
+            ("!", 400),
+            (b64encode(b"<svg/>").decode(), 400),
+            (b64encode(image.getvalue()[:40]).decode(), 400),
+            (b64encode(b"x" * (2 * 1024 * 1024 + 1)).decode(), 413),
+        ]:
+            with self.subTest(expected=expected, length=len(malformed)):
+                self.assertEqual(self.client.post("/api/listings", headers=token,
+                                                  json={**payload, "photo": malformed}).status_code, expected)
+        item = self.json("listings", payload, token)
+        image_response = self.client.get(f"/api/listings/{item['id']}/photo")
+        self.assertEqual(image_response.headers["content-type"], "image/jpeg")
+        self.assertEqual(image_response.headers["x-content-type-options"], "nosniff")
+        with Image.open(BytesIO(image_response.content)) as saved:
+            self.assertEqual(saved.size, (1200, 86))
+            self.assertFalse(saved.getexif())
+        results = self.json("search", {"query": "エレキベース", "budget": 15000})["items"]
+        self.assertEqual(sum(row["id"].startswith("listing-") for row in results), 1)
+        row = next(row for row in results if row["id"] == item["id"])
+        self.assertTrue(row["has_photo"])
+        self.assertNotIn("photo_jpeg", row)
+        self.assertEqual(row["checks"], [{"label": "ノブの効き", "answer": "確認できた"}])
 
     def test_search_filters_preferences_and_budget_boundary(self):
         query = "エレキベース"
