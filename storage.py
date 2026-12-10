@@ -59,13 +59,13 @@ class CatalogStore:
         with self.connect() as db:
             db.execute("SELECT 1").fetchone()
 
-    def listings(self, category):
+    def listings(self, category=None):
         with self.connect() as db:
             return db.execute("""
                 SELECT id, category, name, description, price, origin, attributes, seller_id, status,
                        photo_jpeg IS NOT NULL AS has_photo, checks
-                FROM catalog_items WHERE category = %s ORDER BY id
-                """, (category,)).fetchall()
+                FROM catalog_items WHERE (%s::text IS NULL OR category = %s) ORDER BY id
+                """, (category, category)).fetchall()
 
     def listing_category(self, item_id):
         with self.connect() as db:

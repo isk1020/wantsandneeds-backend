@@ -1,5 +1,6 @@
 from collections import Counter
 from pathlib import Path
+import re
 import unicodedata
 
 ROOT = Path(__file__).resolve().parent
@@ -28,17 +29,45 @@ CATEGORIES = {
     },
 }
 
+LEGACY_CATEGORIES = frozenset(CATEGORIES)
+GENERAL_FIELDS = {key: COMMON_FIELDS[key] for key in ("condition", "color")}
+CATEGORIES.update({
+    "clothing": {"label": "衣類・ファッション", "keywords": ("デニム", "ジーンズ", "シャツ", "ジャケット", "スニーカー"),
+                 "fields": {**GENERAL_FIELDS, "size": ("サイズ", ("XS", "S", "M", "L", "XL", "その他"))}},
+    "books": {"label": "本・雑誌", "keywords": ("書籍", "参考書", "小説", "漫画", "マンガ", "写真集", "雑誌"),
+              "fields": {"condition": COMMON_FIELDS["condition"]}},
+    "electronics": {"label": "家電・PC・スマホ", "keywords": ("電子レンジ", "掃除機", "炊飯器", "スマホ", "カメラ"),
+                    "fields": COMMON_FIELDS},
+    "home": {"label": "生活用品・家具", "keywords": ("収納", "食器", "マグカップ", "クッション"),
+             "fields": GENERAL_FIELDS},
+    "hobby": {"label": "ホビー・楽器・スポーツ", "keywords": ("フィギュア", "プラモデル", "ボードゲーム", "シンセサイザー"),
+              "fields": GENERAL_FIELDS},
+    "other": {"label": "その他", "keywords": (), "fields": GENERAL_FIELDS},
+})
+
+
 def normalize(text):
     return unicodedata.normalize("NFKC", text).casefold().strip()
 
 
 def get_field_specs(category, items=()):
-    fields = CATEGORIES[category]["fields"]
-    brands = sorted({item["attributes"]["brand"] for item in items}, key=normalize)
+    fields = CATEGORIES[category]["fields"] if category else GENERAL_FIELDS
+    brands = sorted({brand for item in items if (brand := item["attributes"].get("brand"))}, key=normalize)
     return [
-        {"key": key, "label": label, "values": list(values)}
+        {"key": key, "label": label, "values": list(values), "required": key == "condition" or category in LEGACY_CATEGORIES}
         for key, (label, values) in fields.items()
     ] + [{"key": "brand", "label": "ブランド", "values": brands}]
+
+
+def keyword_score(query, item):
+    title = " ".join(re.findall(r"[^\W_]+", normalize(item["name"])))
+    description = " ".join(re.findall(r"[^\W_]+", normalize(item["description"])))
+    terms = re.findall(r"[^\W_]+", normalize(query))
+    if not terms or not all(term in title or term in description for term in terms):
+        return 0
+    if " ".join(terms) in title:
+        return 3
+    return 2 if all(term in title for term in terms) else 1
 
 
 def category_for(query):
@@ -48,7 +77,9 @@ def category_for(query):
         return None
     matches = [key for key, category in CATEGORIES.items()
                if any(word in normalized for word in category["keywords"])]
-    return matches[0] if len(matches) == 1 else None
+    legacy_matches = [key for key in matches if key in LEGACY_CATEGORIES]
+    choices = legacy_matches or matches
+    return choices[0] if len(choices) == 1 else None
 
 
 def sample(category, name, price, brand, condition, operation, color, description, **extra):
@@ -96,11 +127,16 @@ def validate_listing(payload):
     values = payload.get("attributes")
     if not isinstance(values, dict):
         raise ValueError("出品条件を入力してください。")
-    attributes = {"brand": read_text(values.get("brand"), "ブランド", 40)}
+    legacy = category in LEGACY_CATEGORIES
+    brand = read_text(values.get("brand", ""), "ブランド", 40, required=legacy)
+    attributes = {"brand": brand} if brand else {}
     for key, (label, options) in CATEGORIES[category]["fields"].items():
-        if values.get(key) not in options:
+        value = values.get(key, "")
+        if not legacy and key != "condition" and value == "":
+            continue
+        if value not in options:
             raise ValueError(f"{label}を選んでください。")
-        attributes[key] = values[key]
+        attributes[key] = value
     return {
         "category": category, "name": read_text(payload.get("name"), "商品名", 100),
         "description": read_text(payload.get("description", ""), "説明", 600, required=False),

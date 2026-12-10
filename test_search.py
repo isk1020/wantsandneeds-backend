@@ -138,6 +138,56 @@ class SearchTest(unittest.TestCase):
         self.assertNotIn("photo_jpeg", row)
         self.assertEqual(row["checks"], [{"label": "ノブの効き", "answer": "確認できた"}])
 
+    def test_wide_categories_search_with_missing_attributes_and_purchase(self):
+        seller = self.account("wide-seller")
+        buyer = self.account("wide-buyer")
+        condition = "中古・傷あり"
+        legacy_draft = self.json("suggestions?query=" + quote("スマホ用ヘッドホン"))
+        self.assertEqual(legacy_draft["categoryKey"], "headphones")
+
+        def add(category, name, price=1800, **attributes):
+            return self.json("listings", {"category": category, "name": name, "price": price,
+                                          "attributes": {"condition": condition, **attributes}}, seller)
+
+        for category, name in [("books", "古い図鑑"), ("electronics", "乾電池チェッカー"),
+                               ("home", "手作りトレイ")]:
+            self.assertEqual(add(category, name)["category"], category)
+        no_category = add("other", "テスト用モーグ石", color="黒")
+        add("home", "テスト用モーグ石置物", 5000)
+        draft = self.json("suggestions?query=" + quote("モーグ石"))
+        self.assertIsNone(draft["categoryKey"])
+        self.assertEqual(draft["bands"], [])
+        payload = {"query": "モーグ石", "budget": 2000, "category": None,
+                   "conditions": {"required": {"condition": [condition]}}}
+        self.assertEqual([item["id"] for item in self.json("search", payload)["items"]], [no_category["id"]])
+        self.assertEqual(self.json("search", {**payload, "category": "books"})["items"], [])
+        self.assertEqual(self.json(f"listings/{no_category['id']}/purchase", {}, buyer)["status"], "sold")
+
+        black = add("clothing", "デニム", size="M", color="黒")
+        white = add("clothing", "古着 デニム", size="L")
+        add("clothing", "デニム", color="黒")
+        add("clothing", "デニム", 6000, size="M", color="黒")
+        matches = self.json("search", {"query": "デニム", "category": "clothing", "budget": 5000,
+                                      "conditions": {"required": {"size": ["M", "L"]},
+                                                     "preferred": {"color": ["黒"]}}})["items"]
+        self.assertEqual([item["id"] for item in matches], [black["id"], white["id"]])
+        self.assertEqual(matches[1]["differences"][0]["actual"], "未記載")
+
+    def test_gemini_category_suggestion_is_optional_and_name_only(self):
+        seller = self.account("suggestion-seller")
+        for response_category, expected in [("books", "books"), ("invented", None)]:
+            reply = {"candidates": [{"content": {"parts": [{"text": json.dumps(
+                {"category": response_category, "questions": ["書き込み", "帯の付属"]},
+            )}]}}]}
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test", "GEMINI_MODEL": "gemini-test"}), patch(
+                "gemini.urlopen", return_value=BytesIO(json.dumps(reply).encode()),
+            ) as transport:
+                data = self.json("listings/questions", {"name": "星の図鑑", "includeCategory": True,
+                                                       "photo": "ignored", "price": 900}, seller)
+                self.assertEqual(data, {"category": expected, "questions": ["書き込み", "帯の付属"]})
+                sent = json.loads(transport.call_args.args[0].data)
+                self.assertEqual(json.loads(sent["contents"][0]["parts"][0]["text"]), {"商品名": "星の図鑑"})
+
     def test_search_filters_preferences_and_budget_boundary(self):
         query = "エレキベース"
         bands = self.json(f"suggestions?query={quote(query)}")["bands"]
