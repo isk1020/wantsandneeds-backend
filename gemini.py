@@ -52,12 +52,12 @@ def condition_questions(name, categories=None):
         choices = {option["key"]: option["label"] for option in categories}
         category_instruction = (
             "次のカテゴリIDから商品名に対応する候補を1件返してください。"
-            "判断できなければ空文字を返してください。"
+            "判断できなければ unknown を返してください。"
             + json.dumps(choices, ensure_ascii=False)
         )
         schema = {
             "type": "OBJECT", "required": ["category", "questions"],
-            "properties": {"category": {"type": "STRING", "enum": ["", *choices]}, "questions": question_schema},
+            "properties": {"category": {"type": "STRING", "enum": ["unknown", *choices]}, "questions": question_schema},
         }
     body = {
         "systemInstruction": {"parts": [{"text": (
