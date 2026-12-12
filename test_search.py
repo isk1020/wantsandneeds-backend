@@ -188,6 +188,71 @@ class SearchTest(unittest.TestCase):
                 sent = json.loads(transport.call_args.args[0].data)
                 self.assertEqual(json.loads(sent["contents"][0]["parts"][0]["text"]), {"商品名": "星の図鑑"})
 
+    def test_comparison_answers_use_stable_values_and_preserve_old_search_attributes(self):
+        seller = self.account("comparison-seller")
+        bass = self.listing()
+        bass["comparison"] = {
+            "overall_condition": "used_clean",
+            "model_number": {"value": "specified", "text": " ＭＤＲ－ ７５０６ "},
+            "operation": "untested",
+            "accessories": "none",
+        }
+        bass["checks"] = {"補足": "試奏していません"}
+        item = self.json("listings", bass, seller)
+        rows = {row["id"]: row for row in item["checks"] if "id" in row}
+        self.assertEqual(rows["model_number"]["normalized_value"], "MDR-7506")
+        self.assertEqual(rows["accessories"]["value"], "none")
+        self.assertEqual(item["checks"][-1], {"label": "補足", "answer": "試奏していません"})
+        self.assertEqual(item["attributes"]["condition"], "中古・目立つ傷なし")
+        self.assertEqual(item["attributes"]["operation"], "動作未確認")
+        results = self.json("search", {"query": "エレキベース", "budget": bass["price"],
+                                      "conditions": {"required": {"operation": ["動作確認済み"]}}})
+        self.assertNotIn(item["id"], {row["id"] for row in results["items"]})
+
+        book = {"category": "books", "name": "比較用の本", "price": 600, "attributes": {},
+                "comparison": {"accessories": "unknown", "model_number": "none"}}
+        item = self.json("listings", book, seller)
+        self.assertEqual({row["id"]: row["value"] for row in item["checks"]},
+                         {"overall_condition": "unanswered", "model_number": "none",
+                          "operation": "unanswered", "accessories": "unknown"})
+        self.assertEqual(item["attributes"]["condition"], "未回答")
+        for invalid in [{"cost": "low"}, {"accessories": "maybe"}, {"model_number": "specified"}]:
+            response = self.client.post("/api/listings", json={**book, "comparison": invalid}, headers=seller)
+            self.assertEqual(response.status_code, 400)
+
+    def test_ai_suggests_known_comparison_ids_without_answers(self):
+        seller = self.account("comparison-ai")
+        reply = {"candidates": [{"content": {"parts": [{"text": json.dumps({
+            "category": "electronics", "questions": [],
+            "comparisonIds": ["model_number", "operation", "operation", "price"],
+        })}]}}]}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test", "GEMINI_MODEL": "gemini-test"}), patch(
+            "gemini.urlopen", return_value=BytesIO(json.dumps(reply).encode()),
+        ) as transport:
+            response = self.json("listings/questions", {"name": "ラジオ", "includeCategory": True,
+                                 "includeComparison": True, "photo": "ignored"}, seller)
+            self.assertEqual(response, {"category": "electronics", "questions": [],
+                                        "comparisonIds": ["model_number", "operation"]})
+            sent = json.loads(transport.call_args.args[0].data)
+            self.assertEqual(json.loads(sent["contents"][0]["parts"][0]["text"]), {"商品名": "ラジオ"})
+
+    def test_observed_question_aliases_share_saved_ids_without_merging_distinct_book_parts(self):
+        seller = self.account("alias-seller")
+        payload = {"category": "books", "name": "比較用の本", "price": 600,
+                   "attributes": {}, "comparison": {}}
+        old = self.json("listings", {**payload, "checks": {"版・刷数": "第2刷"}}, seller)
+        new = self.json("listings", {**payload, "checks": {"版数・刷数": "第2刷",
+                                                 "カバーや帯の有無": "カバーのみ",
+                                                 "帯の有無": "なし"}}, seller)
+        self.assertEqual(old["checks"][-1], new["checks"][-3])
+        self.assertEqual(new["checks"][-3]["id"], "book_edition_printing")
+        self.assertNotIn("id", new["checks"][-2])
+        self.assertNotIn("id", new["checks"][-1])
+        self.assertNotEqual(new["checks"][-2]["label"], new["checks"][-1]["label"])
+        self.assertEqual(self.client.post("/api/listings", json={**payload, "checks": {"版・刷数": "第2刷",
+                                                                                   "版数・刷数": "第3刷"}},
+                                          headers=seller).status_code, 400)
+
     def test_search_filters_preferences_and_budget_boundary(self):
         query = "エレキベース"
         bands = self.json(f"suggestions?query={quote(query)}")["bands"]

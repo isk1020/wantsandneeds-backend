@@ -10,13 +10,19 @@ from fastapi.security import HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from accounts import login, logout, register, session_account
-from catalog import (CATEGORIES, LEGACY_CATEGORIES, SAMPLES, category_for, get_field_specs,
-                     keyword_score, normalize, positive_price, price_bands, read_text, validate_listing)
+from catalog import (ACCESSORY_QUERY, ACCESSORY_TITLE, CATEGORIES, LEGACY_CATEGORIES, SAMPLES,
+                     category_for, clothing_search_kind, get_field_specs, is_demo, keyword_score, local_questions, matches_clothing_kind, model_keys, normalize, positive_price,
+                     price_bands, read_text, validate_listing)
 from clustering import similar_items
+from demo_price import demo_price_band
+from esci_rank import ranker_for
 from gemini import condition_questions, description_draft
+from listing_answers import answer_fields, canonical_questions, comparison_answers, extra_answer
 from listing_photo import MAX_LISTING_BODY, encode_photo
+from merrec_hint import category_hint
 from recommend import text_features, train
 from storage import CatalogStore, PurchaseError, database_conninfo
+import stock_search
 
 MODEL = train()
 BEARER = HTTPBearer(auto_error=False)
@@ -36,22 +42,68 @@ def search_scope(category):
     raise ValueError("カテゴリを選んでください。")
 
 
-def search_candidates(query, category, store):
-    items = store.listings(category)
-    if category in LEGACY_CATEGORIES and category_for(query) == category:
+def literal_candidates(query, category, items, *, narrow=False):
+    if kind := clothing_search_kind(query):
+        return [(item, 0) for item in items if matches_clothing_kind(kind, item)], False
+    legacy = category in LEGACY_CATEGORIES and category_for(query) == category
+    if legacy and not model_keys(query):
+        text = normalize(query)
+        if category == "headphones" and any(is_demo(item) for item in items):
+            if ACCESSORY_QUERY.search(text):
+                return [(item, 0) for item in items if keyword_score(query, item)], True
+            if (text == "ワイヤレスヘッドホン" if narrow
+                    else any(word in text for word in ("ワイヤレス", "bluetooth", "無線"))):
+                return [(item, 0) for item in items
+                        if item["attributes"].get("connection") == "Bluetooth"
+                        and item["attributes"].get("item_kind") != "付属品のみ"], True
+        if narrow and normalize(query) not in CATEGORIES[category]["keywords"]:
+            return [(item, score) for item in items if (score := keyword_score(query, item))], True
         return [(item, 0) for item in items], True
-    return [(item, score) for item in items if (score := keyword_score(query, item))], False
+    return [(item, score) for item in items if (score := keyword_score(query, item))], legacy
+
+
+def search_candidates(query, category, store, items=None):
+    if items is None:
+        items = store.listings(category)
+    enabled = stock_search.is_enabled()
+    intent = stock_search.parse_intent(query) if enabled else ()
+    # Keep the established wireless-headphone purchase and sold-receipt path.
+    if enabled and model_keys(query):
+        return stock_search.model_candidates(query, items), False, {}
+    if not intent or (category == "headphones" and normalize(query) == "ワイヤレスヘッドホン"):
+        if enabled and not intent and len(normalize(query)) == 1:
+            return [], False, {}
+        candidates, legacy = literal_candidates(query, category, items, narrow=enabled)
+        return candidates, legacy, {}
+
+    candidates, related = [], {}
+    for item in items:
+        if not stock_search.match_evidence(intent, item):
+            continue
+        literal = keyword_score(query, item)
+        if literal:
+            candidates.append((item, literal))
+        elif item["status"] == "available" and item["origin"] == "listing":
+            candidates.append((item, 0))
+            related[item["id"]] = "・".join(concept.label for concept in intent)
+    return candidates, False, related
 
 
 def suggestions(query, category, store):
-    candidates, legacy = search_candidates(query, category, store)
+    pool = store.listings(category)
+    candidates, legacy = literal_candidates(query, category, pool)
     items = [item for item, _ in candidates]
+    if stock_search.is_enabled():
+        known = {item["id"] for item in items}
+        matches, _, _ = search_candidates(query, category, store, items=pool)
+        items.extend(item for item, _ in matches if item["id"] not in known)
     return {
         "category": CATEGORIES[category]["label"] if category else None,
         "categoryKey": category,
         "categories": category_options(),
-        "bands": price_bands(category, [item for item in items if item["status"] == "available"]) if legacy else [],
+        "bands": price_bands(category, [item for item in items if item["status"] == "available" and not is_demo(item)]) if legacy else [],
         "fields": get_field_specs(category, items),
+        "localQuestions": local_questions(query, category),
     }
 
 
@@ -84,22 +136,50 @@ def parse_conditions(conditions, fields):
     return groups["required"], groups["preferred"]
 
 
+def manual_conditions(payload):
+    if (not isinstance(payload, dict) or set(payload) - {"required", "preferred"}
+            or any(not isinstance(choice, dict) or set(choice) != {"label", "value"} for choice in payload.values())):
+        raise ValueError("手入力の検索条件を確認してください。")
+    return {
+        mode: {"label": read_text(choice.get("label"), "確認項目", 40),
+               "value": read_text(choice.get("value"), "回答", 100)}
+        for mode, choice in payload.items()
+    }
+
+
+def manual_answer(item, choice):
+    for row in item.get("checks", []):
+        if (row.get("value") not in {"unknown", "unanswered"}
+                and normalize(row["label"]).rstrip("?").strip() == normalize(choice["label"]).rstrip("?").strip()):
+            return row["answer"]
+    return ""
+
+
 def search(payload, store):
     query = read_text(payload.get("query"), "商品名", 100)
     budget = positive_price(payload.get("budget"))
     category = search_scope(payload.get("category", category_for(query)))
-    candidates, legacy = search_candidates(query, category, store)
-    fields = {field["key"]: field for field in get_field_specs(category, (item for item, _ in candidates))}
+    pool = store.listings(category)
+    candidates, legacy, related = search_candidates(query, category, store, items=pool)
+    related_enabled = stock_search.is_enabled()
+    field_items = pool if related_enabled else (item for item, _ in candidates)
+    fields = {field["key"]: field for field in get_field_specs(category, field_items)}
     required, preferred = parse_conditions(payload.get("conditions", {}), fields)
+    manual = manual_conditions(payload.get("manualConditions", {}))
     required_values = {key: {normalize(value) for value in values} for key, values in required.items()}
 
+    keyword_reason = "。商品名から対象の衣類を判定。" if clothing_search_kind(query) else "。商品名・説明文に一致。"
+    body_query = bool(model_keys(query) or category_for(query)) and not ACCESSORY_QUERY.search(normalize(query))
     query_vector = MODEL.vector(text_features(query)) if legacy else {}
+    tie_rank = ranker_for(query, legacy, category)
     results = []
     for item, score in candidates:
         attributes = item["attributes"]
         if item["price"] > budget or any(
             normalize(attributes.get(key, "")) not in values for key, values in required_values.items()
         ):
+            continue
+        if (choice := manual.get("required")) and normalize(manual_answer(item, choice)) != normalize(choice["value"]):
             continue
         if legacy:
             score = MODEL.score(query_vector, category, item["name"], item["description"])
@@ -113,15 +193,31 @@ def search(payload, store):
                 differences.append({
                     "label": fields[key]["label"], "desired": " または ".join(dict.fromkeys(desired)), "actual": actual or "未記載",
                 })
+        if choice := manual.get("preferred"):
+            actual = manual_answer(item, choice)
+            if normalize(actual) == normalize(choice["value"]):
+                matches.append(f"{choice['label']}：{actual}")
+            else:
+                differences.append({"label": choice["label"], "desired": choice["value"], "actual": actual or "未記載"})
+        nearby = related.get(item["id"])
+        reason = f"。関連商品（{nearby}）。" if nearby else keyword_reason
         result = {
-            **item, "differences": differences, "preferredMatches": matches,
-            "reason": ("予算内" + ("・必須条件に一致" if required else "")
-                       + ("。商品名・説明文の関連度で比較。" if legacy else "。商品名・説明文に一致。")),
+            **item, **({"demo": True} if is_demo(item) else {}),
+            "differences": differences, "preferredMatches": matches,
+            "reason": ("予算内" + ("・必須条件に一致" if required or "required" in manual else "")
+                       + ("。商品名・説明文の関連度で比較。" if legacy else reason)),
         }
-        results.append((len(differences), -score, item["price"], item["id"], result))
+        accessory = bool(body_query and ACCESSORY_TITLE.search(normalize(item["name"])))
+        if nearby:
+            result["related"] = True
+        # Exact names lead, then literal hits, then evidence-based additions.
+        tier = 0
+        if related_enabled and not stock_search.exact_title(query, item["name"]):
+            tier = 2 if nearby else 1
+        results.append((tier, accessory, len(differences), -score, -tie_rank(item["name"]), item["price"], item["id"], result))
 
-    results.sort(key=lambda row: row[:4])
-    return {"items": [result for _, _, _, _, result in results]}
+    results.sort(key=lambda row: row[:-1])
+    return {"items": [row[-1] for row in results]}
 
 
 
@@ -176,17 +272,40 @@ def create_app(conninfo=None):
     @api.get("/api/categories")
     def categories():
         return [{**option, "fields": get_field_specs(option["key"])[:-1],
-                 "brandRequired": option["key"] in LEGACY_CATEGORIES} for option in category_options()]
+                 "brandRequired": option["key"] in LEGACY_CATEGORIES,
+                 "comparisonFields": answer_fields()} for option in category_options()]
 
     @api.get("/api/suggestions")
-    def suggested(query: str, request: Request, category: str | None = None):
+    def suggested(query: str, request: Request, category: str | None = None, profileOnly: bool = False):
         query = read_text(query, "商品名", 100)
         scope = category_for(query) if category is None else search_scope(category or None)
-        return suggestions(query, scope, request.app.state.store)
+        if profileOnly:
+            return {"categoryKey": scope, "localQuestions": local_questions(query, scope)}
+        options = suggestions(query, scope, request.app.state.store)
+        if category is None and scope is None and (hint := category_hint(query)):
+            options["categoryHint"] = {"key": hint, "label": CATEGORIES[hint]["label"]}
+        return options
 
     @api.post("/api/search")
     def search_products(payload: dict, request: Request):
         return search(payload, request.app.state.store)
+
+    @api.post("/api/demo-price-band")
+    def demo_price(payload: dict, request: Request, credentials=Depends(BEARER)):
+        if os.environ.get("WAN_SUBMISSION_DEMO") != "1" or not stock_search.is_enabled():
+            raise HTTPException(404, "表示対象外です。")
+        query = read_text(payload.get("query"), "商品名", 100)
+        category = search_scope(payload.get("category"))
+        condition = read_text(payload.get("condition", ""), "状態", 40, required=False)
+        operation = read_text(payload.get("operation", ""), "動作", 40, required=False)
+        brand = read_text(payload.get("brand", ""), "ブランド", 40, required=False)
+        model = read_text(payload.get("model", ""), "型番", 80, required=False)
+        exclude = read_text(payload.get("listingId", ""), "出品ID", 120, required=False)
+        store = request.app.state.store
+        account = required_account(request, credentials) if credentials else None
+        return {"reference": demo_price_band(query, category, condition, operation, brand, model,
+                                             store.available_demo_comparables(),
+                                             account["id"] if account else None, exclude)}
 
     @api.post("/api/listings", status_code=201)
     async def add_listing(request: Request, account=Depends(required_account)):
@@ -203,12 +322,22 @@ def create_app(conninfo=None):
             raise HTTPException(400, "入力形式を確認してください。") from None
         if not isinstance(payload, dict):
             raise HTTPException(400, "入力形式を確認してください。")
-        item = validate_listing(payload)
+        comparison = comparison_answers(payload["comparison"]) if "comparison" in payload else []
+        item = validate_listing(payload, comparison)
         checks = payload.get("checks", {})
         if not isinstance(checks, dict) or len(checks) > 4:
             raise ValueError("追加の確認項目は4件までです。")
-        answers = [{"label": read_text(key, "確認項目", 40), "answer": read_text(value, "回答", 100)}
-                   for key, value in checks.items()]
+        answers = comparison.copy()
+        seen_ids = {row["id"] for row in comparison}
+        for key, value in checks.items():
+            label = read_text(key, "確認項目", 40)
+            answer = read_text(value, "回答", 100)
+            row = extra_answer(label, answer) if comparison else {"label": label, "answer": answer}
+            if field_id := row.get("id"):
+                if field_id in seen_ids:
+                    raise ValueError("同じ確認項目への回答は1件にしてください。")
+                seen_ids.add(field_id)
+            answers.append(row)
         photo = await run_in_threadpool(encode_photo, payload["photo"]) if "photo" in payload else None
         return await run_in_threadpool(request.app.state.store.create_listing, item, account["id"], photo, answers)
 
@@ -216,7 +345,11 @@ def create_app(conninfo=None):
     def listing_questions(payload: dict, _account=Depends(required_account)):
         name = read_text(payload.get("name"), "商品名", 100)
         if payload.get("includeCategory") is True:
-            return condition_questions(name, category_options())
+            fields = answer_fields() if payload.get("includeComparison") is True else None
+            response = condition_questions(name, category_options(), fields)
+            if fields:
+                response["questions"] = canonical_questions(response["questions"])
+            return response
         return {"questions": condition_questions(name)}
 
     @api.get("/api/listings/{item_id}/photo")
@@ -233,9 +366,9 @@ def create_app(conninfo=None):
         category = store.listing_category(item_id)
         if category is None:
             raise HTTPException(404, "対象の商品が見つかりません。")
-        if category not in LEGACY_CATEGORIES:
+        if category not in LEGACY_CATEGORIES or item_id.startswith("demo-"):
             return {"items": []}
-        items = [item for item in store.listings(category) if item["status"] == "available"]
+        items = [item for item in store.listings(category) if item["status"] == "available" and not is_demo(item)]
         return {"items": [{key: item[key] for key in ("id", "name", "price", "origin")}
                           for item in similar_items(items, item_id)]}
 
